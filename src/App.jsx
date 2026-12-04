@@ -1,42 +1,96 @@
-import { BrowserRouter, Routes, Route } from "react-router-dom";
-import Home from "./pages/Home";
-import Cardapio from "./pages/Cliente/Cardapio";
-import MeusPedidos from "./pages/Cliente/MeusPedidos";
-import Menu from "./pages/Cliente/Menu";
-import { AdminRoute } from "./components/ProtectedRoute";
-import AdminCardapio from "./pages/AdminCardapio";
-import AdminPedidos from "./pages/AdminPedidos";
+import React, { useEffect, useState, useMemo } from 'react';
+import { Link, Route, Routes, useParams } from 'react-router-dom';
+import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import { collection, doc, onSnapshot, query, where, orderBy } from 'firebase/firestore';
+import { auth, google, db } from './firebase';
+import { call } from './storeService';
+import { MAX_LINES, MAX_IMAGE } from './domain.mjs';
 
-function App() {
-  return (
-    <BrowserRouter>
-      <Routes>
-        {/* Rotas públicas */}
-        <Route path="/" element={<Home />} />
-        <Route path="/cardapio" element={<Cardapio />} />
-        <Route path="/meus-pedidos" element={<MeusPedidos />} />
-        <Route path="/menu" element={<Menu />} />
-
-        {/* Rotas Admin protegidas */}
-        <Route
-          path="/admin/cardapio"
-          element={
-            <AdminRoute>
-              <AdminCardapio />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="/admin/pedidos"
-          element={
-            <AdminRoute>
-              <AdminPedidos />
-            </AdminRoute>
-          }
-        />
-      </Routes>
-    </BrowserRouter>
-  );
+const money = c => (c / 100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+const methods = {pix:'Pix',dinheiro:'Dinheiro',cartao:'Cartão na retirada'};
+const stages = {aguardando:'em preparo','em preparo':'pronto',pronto:'entregue'};
+const readable = e => e?.message || 'Não foi possível concluir a operação.';
+function useLive(target, list = false) {
+  const [state,set] = useState({loading:true,data:null,error:''});
+  useEffect(()=>{
+    set({loading:!!target,data:null,error:''});
+    if (!target) return;
+    return onSnapshot(target, snap=>set({loading:false,data:list?snap.docs.map(d=>({...d.data(),id:d.id})):snap.exists()?{...snap.data(),id:snap.id}:null,error:''}),e=>set({loading:false,data:null,error:readable(e)}));
+  },[target,list]);
+  return state;
 }
-
-export default App;
+function useTask() {
+  const [busy,setBusy]=useState(false),[error,setError]=useState(''),[ok,setOk]=useState('');
+  const run=async(fn,success='')=>{setBusy(true);setError('');setOk('');try{const r=await fn();setOk(success);return r;}catch(e){setError(readable(e));return undefined;}finally{setBusy(false);}};
+  return {busy,error,ok,run};
+}
+function Feedback({task}) {return <>{task.error&&<p role="alert" className="error">{task.error}</p>}{task.ok&&<p role="status" className="success">{task.ok}</p>}</>}
+function Loading({state}) {return state.loading?<p>Carregando…</p>:state.error?<p className="error" role="alert">{state.error}</p>:null;}
+function Login({user}) {
+  const task=useTask();
+  return <div className="account">{user?<><span>{user.displayName || user.email}</span><button type="button" className="secondary" onClick={()=>task.run(async()=>{await navigator.clipboard.writeText(user.uid);},'Código UID copiado.')}>Copiar meu UID</button><button className="secondary" disabled={task.busy} onClick={()=>task.run(()=>signOut(auth))}>Sair</button></>:<button disabled={task.busy} onClick={()=>task.run(()=>signInWithPopup(auth,google))}>Entrar com Google</button>}<Feedback task={task}/></div>;
+}
+function Home({user}) {
+  return <main className="shell narrow"><section className="hero"><span className="eyebrow">PLATAFORMA MULTILOJA</span><h1>Seu lanche, sua marca.</h1><p>Acesse o endereço exclusivo que sua lanchonete compartilhou com você.</p><Login user={user}/><Link to="/plataforma">Painel da plataforma</Link></section><form className="panel" onSubmit={e=>{e.preventDefault();const slug=new FormData(e.currentTarget).get('slug').trim().toLowerCase();if(/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug))window.location.assign('/'+slug);}}><label>Endereço da lanchonete<input name="slug" placeholder="ex.: burger-house" required pattern="[a-z0-9]+(-[a-z0-9]+)*"/></label><button>Acessar cardápio</button></form></main>;
+}
+function Platform({user}) {
+  const adminRef=useMemo(()=>user?doc(db,'platformAdmins',user.uid):null,[user?.uid]);
+  const admin=useLive(adminRef);const shopsRef=useMemo(()=>admin.data?collection(db,'stores'):null,[!!admin.data]);const shops=useLive(shopsRef,true);const task=useTask();
+  return <main className="shell"><header><Link to="/">Início</Link><Login user={user}/></header><h1>Painel da plataforma</h1>{!user?<p>Entre com a conta autorizada.</p>:admin.loading||admin.error?<Loading state={admin}/>:!admin.data?<p>Acesso restrito ao superadministrador.</p>:<><section className="panel"><h2>Nova lanchonete</h2><p>O proprietário deve entrar com Google e enviar o código obtido em “Copiar meu UID”. Confira o código antes de cadastrar. O link será permanente.</p><form onSubmit={e=>{e.preventDefault();const form=e.currentTarget;const data=Object.fromEntries(new FormData(form));task.run(async()=>{await call('createStore',data);form.reset();},'Lanchonete criada.');}}><label>Nome<input name="name" required maxLength={100}/></label><label>Link (slug)<input name="slug" required minLength={3} maxLength={60} pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="burger-house"/></label><label>UID do proprietário<input name="ownerUid" required maxLength={128}/></label><button disabled={task.busy}>Criar lanchonete</button></form></section><Feedback task={task}/><section className="panel"><h2>Estabelecimentos</h2><Loading state={shops}/>{shops.data?.map(s=><article className="line" key={s.id}><div><strong>{s.name}</strong><p><Link to={`/${s.id}`}>/{s.id}</Link> · {s.active?'Ativa':'Bloqueada'}</p></div><button disabled={task.busy} className="secondary" onClick={()=>task.run(()=>call('setStoreActive',{slug:s.id,active:!s.active}),'Status atualizado.')}>{s.active?'Bloquear':'Ativar'}</button></article>)}</section></>}</main>;
+}
+function ShopRoute({user}) {const {slug}=useParams();if(!slug||! /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)||slug.length>60)return <main className="shell"><p>Link inválido.</p><Link to="/">Início</Link></main>;return <Shop key={`${slug}:${user?.uid||'guest'}`} slug={slug} user={user}/>;}
+function Shop({slug,user}) {
+  const storeRef=useMemo(()=>doc(db,'stores',slug),[slug]);const store=useLive(storeRef);
+  const ownerRef=useMemo(()=>user?doc(db,'storeOwners',slug):null,[slug,user?.uid]);const owner=useLive(ownerRef);const isOwner=!!user&&owner.data?.uid===user.uid;
+  useEffect(()=>{document.title=store.data?.name||'Lanchonete';return()=>{document.title='Plataforma de lanchonetes';};},[store.data?.name]);
+  if(store.loading)return <main className="shell"><p>Carregando lanchonete…</p></main>;
+  if(!store.data)return <main className="shell"><Link to="/">Início</Link><h1>Loja indisponível</h1><p>Confira o endereço ou entre com a conta do proprietário.</p><Login user={user}/></main>;
+  const s=store.data;
+  return <main className="shell" style={{'--accent':s.color||'#b42318'}}><header><Link to="/">Início</Link><Login user={user}/></header><section className="hero">{s.bannerUrl&&<img className="banner" src={s.bannerUrl} alt=""/>}<div className="brand">{s.logoUrl&&<img className="logo" src={s.logoUrl} alt="Logo"/>}<div><h1>{s.name}</h1><p>{s.description}</p><p>{[s.address,s.hours].filter(Boolean).join(' · ')}</p></div></div>{s.whatsapp&&<a href={`https://wa.me/${s.whatsapp}`} target="_blank" rel="noreferrer">WhatsApp da loja</a>}<span className="pill">{s.active&&s.acceptingOrders?'Aceitando pedidos':'Fechada para pedidos'}</span></section><nav><Link to={`/${slug}`}>Cardápio</Link><Link to={`/${slug}/meus-pedidos`}>Meus pedidos</Link>{isOwner&&<Link to={`/${slug}/admin`}>Administrar loja</Link>}</nav><Routes><Route index element={s.active?<Menu slug={slug} shop={s} user={user}/>:<p>Loja bloqueada.</p>}/><Route path="meus-pedidos" element={<Orders slug={slug} user={user}/>}/><Route path="admin" element={owner.loading?<p>Verificando acesso…</p>:isOwner?s.active?<OwnerPanel slug={slug} shop={s}/>:<p>Loja bloqueada. Contate a plataforma.</p>:<p>Acesso restrito ao proprietário. Entre com a conta autorizada.</p>}/><Route path="*" element={<p>Endereço inválido.</p>}/></Routes></main>;
+}
+function Menu({slug,shop,user}) {
+  const target=useMemo(()=>query(collection(db,'stores',slug,'products'),where('active','==',true)),[slug]);const products=useLive(target,true);const [cart,setCart]=useState({});const [cat,setCat]=useState('');const [payment,setPayment]=useState('');const [name,setName]=useState(user?.displayName||'');const [note,setNote]=useState('');const [requestId,setRequestId]=useState(()=>crypto.randomUUID());const [receipt,setReceipt]=useState(null);const task=useTask();
+  const all=products.data||[];const categories=[...new Set(all.map(p=>p.category))].sort();const lines=all.filter(p=>cart[p.id]>0).map(p=>({...p,qty:cart[p.id]}));const total=lines.reduce((a,p)=>a+p.priceCents*p.qty,0);const unavailable=Object.keys(cart).filter(id=>cart[id]>0&&!all.some(p=>p.id===id));
+  const change=(id,delta)=>{if(delta>0&&!cart[id]&&Object.keys(cart).length>=MAX_LINES)return;setCart(c=>{const next={...c};next[id]=Math.max(0,Math.min(20,(next[id]||0)+delta));if(!next[id])delete next[id];return next;});setRequestId(crypto.randomUUID());setReceipt(null);};
+  const selected=shop.payments.includes(payment)?payment:shop.payments[0]||'';
+  return <><section><h2>Cardápio</h2>{!user&&<p>Entre com Google para adicionar produtos ao carrinho.</p>}<Loading state={products}/><div className="chips"><button className={!cat?'':'secondary'} onClick={()=>setCat('')}>Todos</button>{categories.map(c=><button key={c} className={cat===c?'':'secondary'} onClick={()=>setCat(c)}>{c}</button>)}</div><div className="grid">{all.filter(p=>!cat||p.category===cat).map(p=><article key={p.id} className="product">{p.imageUrl&&<img src={p.imageUrl} alt="" loading="lazy"/>}<div><small>{p.category}</small><h3>{p.name}</h3><p>{p.description}</p><strong>{money(p.priceCents)}</strong><button disabled={!user||!shop.acceptingOrders||task.busy||cart[p.id]>=20||(!cart[p.id]&&Object.keys(cart).length>=MAX_LINES)} onClick={()=>change(p.id,1)}>Adicionar</button></div></article>)}</div>{!products.loading&&!products.error&&!all.length&&<p>Nenhum produto disponível.</p>}</section><section className="panel"><h2>Seu pedido · retirada no balcão</h2><p>Até {MAX_LINES} produtos diferentes e 20 unidades de cada.</p>{receipt&&<div className="success">Pedido registrado. Total: {money(receipt.totalCents)}. {receipt.pixKey&&<>Chave Pix: <strong>{receipt.pixKey}</strong>. Aguarde a confirmação da loja.</>} <Link to={`/${slug}/meus-pedidos`}>Acompanhar pedido</Link></div>}{!lines.length&&<p>Carrinho vazio.</p>}{lines.map(p=><div className="line" key={p.id}><span>{p.name} · {money(p.priceCents*p.qty)}</span><div className="actions"><button className="secondary" disabled={task.busy} onClick={()=>change(p.id,-1)}>−</button><strong>{p.qty}</strong><button className="secondary" disabled={task.busy||p.qty>=20} onClick={()=>change(p.id,1)}>+</button></div></div>)}{unavailable.length>0&&<div className="error">Há produtos indisponíveis. <button onClick={()=>{setCart(c=>Object.fromEntries(Object.entries(c).filter(([id])=>!unavailable.includes(id))));setRequestId(crypto.randomUUID());}}>Remover indisponíveis</button></div>}<h3>Total: {money(total)}</h3>{!user?<p>Entre com Google no topo para finalizar.</p>:<form onSubmit={e=>{e.preventDefault();task.run(async()=>{const r=await call('placeOrder',{slug,requestId,items:lines.map(p=>({id:p.id,qty:p.qty})),expectedTotalCents:total,payment:selected,customerName:name,note});setReceipt(r);setCart({});setRequestId(crypto.randomUUID());},'Pedido enviado.');}}><label>Nome para retirada<input value={name} onChange={e=>setName(e.target.value)} required maxLength={100} disabled={task.busy}/></label><label>Pagamento<select value={selected} onChange={e=>setPayment(e.target.value)} disabled={task.busy}>{shop.payments.map(m=><option key={m} value={m}>{methods[m]}</option>)}</select></label><label>Observações<textarea value={note} onChange={e=>setNote(e.target.value)} maxLength={300} disabled={task.busy}/></label><p>O pagamento será confirmado manualmente pelo estabelecimento.</p><button disabled={task.busy||products.loading||!!products.error||!shop.acceptingOrders||!lines.length||!!unavailable.length}>Finalizar pedido</button></form>}<Feedback task={task}/></section></>;
+}
+function OrderCard({o,admin=false,task,slug}) {
+  const date=o.createdAt?.toDate?.();
+  return <article className="panel order"><div className="line"><strong>Pedido #{o.id.slice(-8)}</strong><span className="pill">{o.status}</span></div><p>{date?.toLocaleString('pt-BR')} · {o.customerName}</p><ul>{o.items.map(p=><li key={p.id}>{p.qty} × {p.name} — {money(p.priceCents*p.qty)}</li>)}</ul><p><strong>Total: {money(o.totalCents)}</strong> · {methods[o.payment]}</p><p>Pagamento: {o.paymentStatus==='confirmado_manual'?'Confirmado pela loja':'Pendente'}</p>{o.pixKey&&!admin&&o.paymentStatus==='pendente'&&o.status!=='cancelado'&&<p>Chave Pix: <strong>{o.pixKey}</strong></p>}{o.note&&<p>Observação: {o.note}</p>}{admin&&<div className="actions">{o.paymentStatus==='pendente'&&o.status!=='cancelado'&&<button disabled={task.busy} onClick={()=>{if(confirm('Confirma que o valor foi efetivamente recebido?'))task.run(()=>call('updateOrder',{slug,id:o.id,action:'confirmPayment'}),'Pagamento confirmado.');}}>Confirmar recebimento</button>}{stages[o.status]&&<button disabled={task.busy||(stages[o.status]==='entregue'&&o.paymentStatus!=='confirmado_manual')} onClick={()=>task.run(()=>call('updateOrder',{slug,id:o.id,action:'status',status:stages[o.status]}),'Status atualizado.')}>Marcar {stages[o.status]}</button>}{stages[o.status]&&o.paymentStatus!=='confirmado_manual'&&<button className="danger" disabled={task.busy} onClick={()=>{if(confirm('Cancelar este pedido?'))task.run(()=>call('updateOrder',{slug,id:o.id,action:'status',status:'cancelado'}),'Pedido cancelado.');}}>Cancelar</button>}</div>}</article>;
+}
+function Orders({slug,user,admin=false}) {
+  const target=useMemo(()=>!user&&!admin?null:admin?query(collection(db,'stores',slug,'orders'),orderBy('createdAt','desc')):query(collection(db,'stores',slug,'orders'),where('userId','==',user.uid),orderBy('createdAt','desc')),[slug,user?.uid,admin]);const orders=useLive(target,true);const task=useTask();
+  return <section><h2>{admin?'Pedidos da loja':'Meus pedidos'}</h2>{!admin&&!user?<p>Entre com Google para acompanhar seus pedidos.</p>:<><Loading state={orders}/><Feedback task={task}/>{orders.data?.map(o=><OrderCard key={o.id} o={o} slug={slug} admin={admin} task={task}/>)}{!orders.loading&&!orders.error&&!orders.data?.length&&<p>Nenhum pedido.</p>}</>}</section>;
+}
+async function compressImage(file) {
+  if(!['image/jpeg','image/png','image/webp'].includes(file.type)||file.size>10*1024*1024)throw Error('Selecione JPG, PNG ou WebP de até 10 MB.');
+  const bitmap=await createImageBitmap(file);
+  try {
+    const canvas=document.createElement('canvas');const ctx=canvas.getContext('2d');if(!ctx)throw Error('Não foi possível preparar a imagem.');
+    for(const size of [900,720,540,400,300,200]){
+      const scale=Math.min(1,size/Math.max(bitmap.width,bitmap.height));canvas.width=Math.max(1,Math.round(bitmap.width*scale));canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+      ctx.fillStyle='#ffffff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      for(const quality of [.82,.65,.48,.32]){const data=canvas.toDataURL('image/jpeg',quality);if(data.startsWith('data:image/jpeg;base64,')&&data.length<=MAX_IMAGE)return data;}
+    }
+    throw Error('Imagem muito detalhada. Use uma imagem menor ou um link HTTPS.');
+  }finally{bitmap.close();}
+}
+function ImageField({label,value,onChange,disabled}) {
+  const task=useTask();return <div className="image-field"><label>{label} (URL HTTPS)<input type="url" value={value.startsWith('data:')?'':value} onChange={e=>onChange(e.target.value)} maxLength={2048} disabled={disabled||task.busy}/></label>{value&&<><img className="thumb" src={value} alt="Prévia"/><button type="button" className="secondary" disabled={disabled||task.busy} onClick={()=>onChange('')}>Remover imagem</button></>}<label>Ou selecionar imagem (até 10 MB; compressão automática)<input type="file" accept="image/jpeg,image/png,image/webp" disabled={disabled||task.busy} onChange={e=>{const file=e.target.files[0];if(file)task.run(async()=>onChange(await compressImage(file)),'Imagem preparada. Salve as alterações.');}}/></label>{task.busy&&<p>Comprimindo imagem…</p>}<Feedback task={task}/></div>;
+}
+function Settings({slug,shop}) {
+  const [form,setForm]=useState(()=>({name:shop.name,description:shop.description,logoUrl:shop.logoUrl,bannerUrl:shop.bannerUrl,color:shop.color,whatsapp:shop.whatsapp,address:shop.address,hours:shop.hours,acceptingOrders:shop.acceptingOrders,payments:shop.payments,pixKey:shop.pixKey}));const task=useTask();const set=(k,v)=>setForm(f=>({...f,[k]:v}));
+  return <section className="panel"><h2>Personalizar lanchonete</h2><p>Link permanente: <Link to={`/${slug}`}>{window.location.origin}/{slug}</Link></p><form onSubmit={e=>{e.preventDefault();task.run(()=>call('saveStore',{slug,...form}),'Configurações salvas.');}}><fieldset disabled={task.busy}><label>Nome<input required maxLength={100} value={form.name} onChange={e=>set('name',e.target.value)}/></label><label>Descrição<textarea maxLength={500} value={form.description} onChange={e=>set('description',e.target.value)}/></label><div className="grid two"><ImageField slug={slug} label="Logo" value={form.logoUrl} onChange={v=>set('logoUrl',v)} disabled={task.busy}/><ImageField slug={slug} label="Banner" value={form.bannerUrl} onChange={v=>set('bannerUrl',v)} disabled={task.busy}/></div><label>Cor principal<input type="color" value={form.color} onChange={e=>set('color',e.target.value)}/></label><label>WhatsApp com DDI (somente números)<input value={form.whatsapp} maxLength={15} onChange={e=>set('whatsapp',e.target.value)} placeholder="5535999999999"/></label><label>Endereço<input value={form.address} maxLength={300} onChange={e=>set('address',e.target.value)}/></label><label>Horário de funcionamento<input value={form.hours} maxLength={200} onChange={e=>set('hours',e.target.value)} placeholder="Seg–sáb, 18h às 23h"/></label><label className="check"><input type="checkbox" checked={form.acceptingOrders} onChange={e=>set('acceptingOrders',e.target.checked)}/> Aceitar pedidos</label><h3>Formas de pagamento</h3>{Object.entries(methods).map(([key,label])=><label className="check" key={key}><input type="checkbox" checked={form.payments.includes(key)} onChange={e=>set('payments',e.target.checked?[...form.payments,key]:form.payments.filter(x=>x!==key))}/>{label}</label>)}{form.payments.includes('pix')&&<label>Chave Pix da loja (pública; prefira chave aleatória)<input required maxLength={254} value={form.pixKey} onChange={e=>set('pixKey',e.target.value)}/></label>}<button>Salvar configurações</button></fieldset></form><Feedback task={task}/></section>;
+}
+const emptyProduct={name:'',description:'',category:'',imageUrl:'',price:'',active:true};
+function Products({slug}) {
+  const target=useMemo(()=>collection(db,'stores',slug,'products'),[slug]);const products=useLive(target,true);const [form,setForm]=useState(emptyProduct);const task=useTask();const set=(k,v)=>setForm(f=>({...f,[k]:v}));
+  return <section><div className="panel"><h2>{form.id?'Editar produto':'Cadastrar produto'}</h2><form onSubmit={e=>{e.preventDefault();task.run(async()=>{const {price,...data}=form;await call('saveProduct',{slug,...data,priceCents:Math.round(Number(price)*100)});setForm(emptyProduct);},'Produto salvo.');}}><fieldset disabled={task.busy}><label>Nome<input required maxLength={120} value={form.name} onChange={e=>set('name',e.target.value)}/></label><label>Descrição<textarea maxLength={500} value={form.description} onChange={e=>set('description',e.target.value)}/></label><label>Categoria<input required maxLength={80} value={form.category} onChange={e=>set('category',e.target.value)}/></label><label>Preço (R$)<input required type="number" min="0.01" max="100000" step="0.01" value={form.price} onChange={e=>set('price',e.target.value)}/></label><ImageField key={form.id||'new'} slug={slug} label="Foto do produto" value={form.imageUrl} onChange={v=>set('imageUrl',v)} disabled={task.busy}/><label className="check"><input type="checkbox" checked={form.active} onChange={e=>set('active',e.target.checked)}/> Disponível no cardápio</label><div className="actions"><button>Salvar produto</button>{form.id&&<button type="button" className="secondary" onClick={()=>setForm(emptyProduct)}>Cancelar edição</button>}</div></fieldset></form><Feedback task={task}/></div><h2>Produtos cadastrados</h2><Loading state={products}/>{products.data?.map(p=><article key={p.id} className="panel line"><div><strong>{p.name} · {money(p.priceCents)}</strong><p>{p.category} · {p.active?'Ativo':'Oculto'}</p></div><div className="actions"><button className="secondary" disabled={task.busy} onClick={()=>setForm({id:p.id,name:p.name,description:p.description,category:p.category,imageUrl:p.imageUrl,price:(p.priceCents/100).toFixed(2),active:p.active})}>Editar</button><button className="danger" disabled={task.busy} onClick={()=>{if(confirm('Excluir este produto?'))task.run(()=>call('deleteProduct',{slug,id:p.id}),'Produto excluído.');}}>Excluir</button></div></article>)}</section>;
+}
+function OwnerPanel({slug,shop}) {const [tab,setTab]=useState('settings');return <><nav><button className={tab==='settings'?'':'secondary'} onClick={()=>setTab('settings')}>Personalização</button><button className={tab==='products'?'':'secondary'} onClick={()=>setTab('products')}>Produtos</button><button className={tab==='orders'?'':'secondary'} onClick={()=>setTab('orders')}>Pedidos</button></nav>{tab==='settings'?<Settings slug={slug} shop={shop}/>:tab==='products'?<Products slug={slug}/>:<Orders slug={slug} admin/>}</>;}
+export default function App() {
+  const [user,setUser]=useState(null),[loading,setLoading]=useState(true);useEffect(()=>onAuthStateChanged(auth,u=>{setUser(u);setLoading(false);},()=>setLoading(false)),[]);
+  if(loading)return <main className="shell">Carregando…</main>;
+  return <Routes><Route path="/" element={<Home user={user}/>}/><Route path="/plataforma" element={<Platform key={user?.uid||'guest'} user={user}/>}/><Route path="/:slug/*" element={<ShopRoute user={user}/>}/></Routes>;
+}

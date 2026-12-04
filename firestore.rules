@@ -1,0 +1,110 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signed() { return request.auth != null && request.auth.token.email_verified == true; }
+    function superAdmin() { return signed() && exists(/databases/$(database)/documents/platformAdmins/$(request.auth.uid)); }
+    function owner(s) { return signed() && get(/databases/$(database)/documents/storeOwners/$(s)).data.uid == request.auth.uid; }
+    function shop(s) { return get(/databases/$(database)/documents/stores/$(s)).data; }
+    function active(s) { return shop(s).active == true; }
+    function validSlug(s) { return s.size() >= 3 && s.size() <= 60 && s.matches('[a-z0-9]+(-[a-z0-9]+)*') && !(s in ['admin','login','menu','cardapio','meus-pedidos','plataforma','api','assets','favicon','index','www','suporte']); }
+    function txt(v,max) { return v is string && v.size() <= max; }
+    function required(v,max) { return txt(v,max) && v.size() > 0; }
+    function image(v) { return v is string && (v == '' || (v.size() <= 2048 && v.matches('https://[^\\s]+')) || (v.size() <= 100000 && v.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+'))); }
+    function exact(d,fields) { return d.keys().hasAll(fields) && d.keys().hasOnly(fields); }
+    function validStore(d) {
+      return exact(d,['name','active','description','logoUrl','bannerUrl','color','whatsapp','address','hours','acceptingOrders','payments','pixKey','createdAt'])
+        && required(d.name,100) && d.active is bool && txt(d.description,500)
+        && image(d.logoUrl) && image(d.bannerUrl) && d.color is string && d.color.matches('#[0-9a-fA-F]{6}')
+        && txt(d.whatsapp,15) && (d.whatsapp == '' || d.whatsapp.matches('[0-9]{10,15}'))
+        && txt(d.address,300) && txt(d.hours,200) && d.acceptingOrders is bool
+        && d.payments is list && d.payments.size() >= 1 && d.payments.size() <= 3
+        && d.payments.toSet().size() == d.payments.size() && d.payments.hasOnly(['pix','dinheiro','cartao'])
+        && txt(d.pixKey,254) && (('pix' in d.payments && d.pixKey.size() > 0) || (!('pix' in d.payments) && d.pixKey == ''))
+        && d.createdAt is timestamp;
+    }
+    function validProduct(d) {
+      return exact(d,['name','description','category','imageUrl','priceCents','active'])
+        && required(d.name,120) && txt(d.description,500) && required(d.category,80)
+        && image(d.imageUrl) && d.active is bool && d.priceCents is int && d.priceCents >= 1 && d.priceCents <= 10000000;
+    }
+    function productId(id) { return id is string && id.matches('[A-Za-z0-9_-]{1,100}'); }
+    // Cada linha consulta somente o produto correspondente da própria loja.
+    // IDs, quantidades e preço são validados antes de comparar o documento real.
+    function checkedValue(s,line) {
+      let p = get(/databases/$(database)/documents/stores/$(s)/products/$(line.id)).data;
+      return p.active == true && p.priceCents is int && line.priceCents == p.priceCents && line.name == p.name
+        ? line.priceCents * line.qty : -1;
+    }
+    function lineValue(s,line) {
+      return line is map && line.keys().hasOnly(['id','qty','name','priceCents'])
+        && productId(line.id) && line.qty is int && line.qty >= 1 && line.qty <= 20
+        && line.priceCents is int && line.priceCents >= 1 && line.priceCents <= 10000000
+        && line.name is string
+        ? checkedValue(s,line) : -1;
+    }
+    function validTotal(s,items,total) {
+      let n = items.size();
+      let v0 = lineValue(s,items[0]);
+      let v1 = n > 1 ? lineValue(s,items[1]) : 0;
+      let v2 = n > 2 ? lineValue(s,items[2]) : 0;
+      let v3 = n > 3 ? lineValue(s,items[3]) : 0;
+      let ids = [items[0].id, items[n > 1 ? 1 : 0].id, items[n > 2 ? 2 : 0].id, items[n > 3 ? 3 : 0].id];
+      return v0 > 0 && v1 >= 0 && v2 >= 0 && v3 >= 0
+        && total == v0 + v1 + v2 + v3 && ids.toSet().size() == n;
+    }
+    function ownId(id) { return signed() && request.auth.uid.matches('[A-Za-z0-9_-]{1,128}') && id.matches(request.auth.uid + '_[0-9a-fA-F-]{36}'); }
+    function validOrder(s,id,d) {
+      let st = shop(s);
+      return ownId(id) && exact(d,['items','totalCents','userId','customerName','note','payment','pixKey','paymentStatus','status','fulfillment','createdAt'])
+        && d.userId == request.auth.uid && required(d.customerName,100) && txt(d.note,300)
+        && d.status == 'aguardando' && d.paymentStatus == 'pendente' && d.fulfillment == 'retirada' && d.createdAt == request.time
+        && st.active == true && st.acceptingOrders == true && d.payment in ['pix','dinheiro','cartao'] && d.payment in st.payments
+        && d.pixKey == (d.payment == 'pix' ? st.pixKey : '')
+        && d.items is list && d.items.size() >= 1 && d.items.size() <= 4 && d.totalCents is int && d.totalCents > 0
+        && validTotal(s,d.items,d.totalCents);
+    }
+    function orderUpdate(old,n) {
+      let changed = n.diff(old).affectedKeys();
+      return (changed.hasOnly(['paymentStatus','paidAt']) && old.status != 'cancelado' && old.paymentStatus == 'pendente' && n.paymentStatus == 'confirmado_manual' && n.paidAt == request.time)
+      || (changed.hasOnly(['status','updatedAt']) && n.updatedAt == request.time && (
+        (old.status == 'aguardando' && n.status == 'em preparo') ||
+        (old.status == 'em preparo' && n.status == 'pronto') ||
+        (old.status == 'pronto' && n.status == 'entregue' && old.paymentStatus == 'confirmado_manual') ||
+        (old.status in ['aguardando','em preparo','pronto'] && n.status == 'cancelado' && old.paymentStatus == 'pendente')));
+    }
+    match /platformAdmins/{uid} {
+      allow get: if signed() && request.auth.uid == uid;
+      // Bootstrap exclusivamente pelo Console Firebase (IAM). Nenhuma escrita pelo app.
+    }
+    match /storeOwners/{s} {
+      allow get: if superAdmin() || (signed() && resource.data.uid == request.auth.uid);
+      allow create: if superAdmin() && validSlug(s) && exact(request.resource.data,['uid'])
+        && request.resource.data.uid is string && request.resource.data.uid.matches('[A-Za-z0-9_-]{1,128}')
+        && !exists(/databases/$(database)/documents/stores/$(s))
+        && getAfter(/databases/$(database)/documents/stores/$(s)).data.active == true;
+    }
+    match /stores/{s} {
+      allow get: if superAdmin() || resource.data.active == true || owner(s);
+      allow list: if superAdmin();
+      allow create: if superAdmin() && validSlug(s) && validStore(request.resource.data)
+        && request.resource.data.active == true && request.resource.data.acceptingOrders == false && request.resource.data.createdAt == request.time
+        && !exists(/databases/$(database)/documents/storeOwners/$(s))
+        && getAfter(/databases/$(database)/documents/storeOwners/$(s)).data.uid is string;
+      allow update: if (superAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active']) && request.resource.data.active is bool)
+        || (owner(s) && resource.data.active == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','description','logoUrl','bannerUrl','color','whatsapp','address','hours','acceptingOrders','payments','pixKey']) && validStore(request.resource.data));
+      match /products/{id} {
+        allow get,list: if (active(s) && resource.data.active == true) || (active(s) && owner(s));
+        allow create,update: if active(s) && owner(s) && productId(id) && validProduct(request.resource.data);
+        allow delete: if active(s) && owner(s);
+      }
+      match /orders/{id} {
+        allow get: if (signed() && resource != null && resource.data.userId == request.auth.uid) || (resource == null && ownId(id)) || (active(s) && owner(s));
+        allow list: if (signed() && resource.data.userId == request.auth.uid) || (active(s) && owner(s));
+        allow create: if signed() && validOrder(s,id,request.resource.data);
+        allow update: if active(s) && owner(s) && orderUpdate(resource.data,request.resource.data);
+      }
+    }
+    // Coleções antigas preservadas, porém inacessíveis ao novo app.
+    match /{document=**} { allow read,write: if false; }
+  }
+}

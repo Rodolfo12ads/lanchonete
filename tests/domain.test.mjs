@@ -1,0 +1,10 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {validSlug,calculate,nextStatus,imageValue,MAX_IMAGE,MAX_LINES} from '../src/domain.mjs';
+const products=new Map(Array.from({length:9},(_,i)=>['p'+i,{name:'Produto '+i,active:true,priceCents:1500+i}]));
+test('links válidos e reservados',()=>{assert.equal(validSlug('burger-house'),true);for(const s of ['plataforma','a','../loja','LOJA','meus-pedidos','loja--a'])assert.equal(validSlug(s),false);});
+test('preços reais, ignorando dados enviados pelo navegador',()=>{assert.deepEqual(calculate([{id:'p0',qty:2,priceCents:1}],products),{items:[{id:'p0',qty:2,name:'Produto 0',priceCents:1500}],totalCents:3000});});
+test('limite de quatro itens diferentes',()=>{assert.equal(MAX_LINES,4);const items=[...products.keys()].map(id=>({id,qty:20}));for(let n=1;n<=4;n++)assert.equal(calculate(items.slice(0,n),products).items.length,n);assert.throws(()=>calculate(items.slice(0,5),products));});
+test('rejeita duplicados, produtos inexistentes, inativos e quantidades inválidas',()=>{for(const items of [[{id:'p0',qty:0}],[{id:'p0',qty:21}],[{id:'p0',qty:1.5}],[{id:'p9',qty:1}],[{id:'p0',qty:1},{id:'p0',qty:2}]])assert.throws(()=>calculate(items,products));assert.throws(()=>calculate([{id:'p0',qty:1}],new Map([['p0',{active:false,priceCents:100}]])));});
+test('status final não permite novas transições',()=>{assert.deepEqual(nextStatus.entregue,[]);assert.deepEqual(nextStatus.cancelado,[]);});
+test('limite de imagem e formatos seguros',()=>{assert(imageValue(''));assert(imageValue('https://example.com/logo.png'));assert(imageValue('data:image/jpeg;base64,AAAA'));assert(!imageValue('javascript:alert(1)'));assert(!imageValue('data:image/svg+xml;base64,AAAA'));assert(!imageValue('data:image/jpeg;base64,'+'A'.repeat(MAX_IMAGE)));});

@@ -1,0 +1,14 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function owner(slug) {
+      return request.auth != null && firestore.get(/databases/(default)/documents/storeOwners/$(slug)).data.uid == request.auth.uid;
+    }
+    function active(slug) { return firestore.get(/databases/(default)/documents/stores/$(slug)).data.active == true; }
+    match /stores/{slug}/images/{imageId} {
+      allow read: if active(slug) || owner(slug);
+      allow create: if owner(slug) && active(slug) && request.resource.size <= 2 * 1024 * 1024 && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow update, delete: if false;
+    }
+  }
+}
