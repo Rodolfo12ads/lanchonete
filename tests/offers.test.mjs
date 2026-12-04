@@ -1,0 +1,13 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {offerOf,validOffer,centsFromInput,offerFromForm,groupOffers,isPromotion} from '../src/offers.mjs';
+import {calculate} from '../src/domain.mjs';
+const standard={kind:'standard',group:'X-Burguer',regularPriceCents:0};
+const variant={kind:'variant',group:'X-Burguer',regularPriceCents:0};
+const combo={kind:'combo',group:'',regularPriceCents:4000};
+const p=(id,name,priceCents,offer,category='Lanches')=>({id,name,priceCents,offer,category,active:true});
+test('V7: produtos antigos permanecem válidos e independentes',()=>{const old={id:'old',name:'Antigo',category:'Bebidas',priceCents:600};assert.equal(offerOf(old).kind,'standard');assert.equal(groupOffers([old])[0].title,'Antigo');assert.equal(isPromotion(old),false);});
+test('V7: preços em centavos e entradas inválidas',()=>{assert.equal(centsFromInput('19,90'),1990);assert.equal(centsFromInput('0.01'),1);assert.equal(centsFromInput('100000'),10000000);for(const v of ['0','-5','1.111','1e2','100000.01','', 'abc'])assert.throws(()=>centsFromInput(v));});
+test('V7: valida tipo, agrupamento e preço anterior',()=>{assert(validOffer(variant,2500));assert(validOffer(combo,3500));for(const o of [{...variant,group:''},{...combo,group:'x'},{...combo,regularPriceCents:3500},{...combo,regularPriceCents:10000001},{...combo,regularPriceCents:4000.2},{...combo,other:true},{...combo,kind:'bad'}])assert(!validOffer(o,3500));assert.deepEqual(offerFromForm({kind:'variant',group:' X-Burguer ',regularPrice:'30'},2500),{...variant,regularPriceCents:3000});});
+test('V7: agrupamento por categoria e grupo, combos não agrupados',()=>{const list=[p('a','Tradicional',1900,standard),p('b','Com bacon',2500,variant),p('c','Combo',3500,combo),p('d','Outro',600,standard,'Bebidas')];const groups=groupOffers(list);assert.equal(groups.length,3);assert.deepEqual(groups[0].products.map(x=>x.id),['a','b']);assert.equal(groups[1].title,'Combo');assert.equal(groups[2].products.length,1);assert(isPromotion(list[2]));});
+test('V7: carrinho mantém versões separadas e usa somente preço atual oficial',()=>{const list=[p('a','Tradicional',1900,standard),p('b','Com bacon',2500,variant),p('c','Combo',3500,combo)];const products=new Map(list.map(x=>[x.id,x]));const result=calculate([{id:'a',qty:1},{id:'b',qty:2,priceCents:1},{id:'c',qty:1,priceCents:1}],products);assert.equal(result.totalCents,10400);assert.equal(result.items[1].name,'Com bacon');assert.equal(result.items[2].priceCents,3500);});

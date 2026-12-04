@@ -22,25 +22,44 @@ service cloud.firestore {
         && txt(d.pixKey,254) && (('pix' in d.payments && d.pixKey.size() > 0) || (!('pix' in d.payments) && d.pixKey == ''))
         && d.createdAt is timestamp;
     }
+    function validHours(v) {
+      return v is string && (v == '' || v == 'Fechado' || v.matches('([01][0-9]|2[0-3]):[0-5][0-9]-([01][0-9]|2[0-3]):[0-5][0-9]'));
+    }
+    function validAppearance(d) {
+      let h = d.weeklyHours;
+      return exact(d,['secondaryColor','layout','announcement','categoryOrder','weeklyHours'])
+        && d.secondaryColor is string && d.secondaryColor.matches('#[0-9a-fA-F]{6}')
+        && d.layout in ['grid','list'] && txt(d.announcement,180) && txt(d.categoryOrder,1000)
+        && h is map && exact(h,['mon','tue','wed','thu','fri','sat','sun'])
+        && validHours(h.mon) && validHours(h.tue) && validHours(h.wed) && validHours(h.thu)
+        && validHours(h.fri) && validHours(h.sat) && validHours(h.sun);
+    }
+    // V7: metadados opcionais. Pedidos continuam usando o preço real do SKU.
+    function validOffer(o,price) {
+      return o is map && exact(o,['kind','group','regularPriceCents'])
+        && o.kind in ['standard','variant','combo'] && txt(o.group,80)
+        && (o.kind != 'variant' || o.group.size() > 0) && (o.kind != 'combo' || o.group == '')
+        && o.regularPriceCents is int && (o.regularPriceCents == 0 || (o.regularPriceCents > price && o.regularPriceCents <= 10000000));
+    }
     function validProduct(d) {
-      return exact(d,['name','description','category','imageUrl','priceCents','active'])
+      return d.keys().hasAll(['name','description','category','imageUrl','priceCents','active'])
+        && d.keys().hasOnly(['name','description','category','imageUrl','priceCents','active','offer'])
+        && (!('offer' in d) || validOffer(d.offer,d.priceCents))
         && required(d.name,120) && txt(d.description,500) && required(d.category,80)
         && image(d.imageUrl) && d.active is bool && d.priceCents is int && d.priceCents >= 1 && d.priceCents <= 10000000;
     }
     function productId(id) { return id is string && id.matches('[A-Za-z0-9_-]{1,100}'); }
-    // Cada linha consulta somente o produto correspondente da própria loja.
-    // IDs, quantidades e preço são validados antes de comparar o documento real.
-    function checkedValue(s,line) {
-      let p = get(/databases/$(database)/documents/stores/$(s)/products/$(line.id)).data;
-      return p.active == true && p.priceCents is int && line.priceCents == p.priceCents && line.name == p.name
-        ? line.priceCents * line.qty : -1;
-    }
+    // V8.1: comparar o mapa inteiro com o SKU oficial evita validar cada
+    // chave separadamente. A igualdade exige os mesmos campos e valores.
     function lineValue(s,line) {
-      return line is map && line.keys().hasOnly(['id','qty','name','priceCents'])
-        && productId(line.id) && line.qty is int && line.qty >= 1 && line.qty <= 20
-        && line.priceCents is int && line.priceCents >= 1 && line.priceCents <= 10000000
-        && line.name is string
-        ? checkedValue(s,line) : -1;
+      let id = line.id;
+      let qty = line.qty;
+      let p = productId(id) ? get(/databases/$(database)/documents/stores/$(s)/products/$(id)).data : null;
+      return p != null && p.active == true && p.name is string
+        && p.priceCents is int && p.priceCents >= 1 && p.priceCents <= 10000000
+        && qty is int && qty >= 1 && qty <= 20 && line.priceCents is int
+        && line == {'id':id,'qty':qty,'name':p.name,'priceCents':p.priceCents}
+        ? p.priceCents * qty : -1;
     }
     function validTotal(s,items,total) {
       let n = items.size();
@@ -48,20 +67,51 @@ service cloud.firestore {
       let v1 = n > 1 ? lineValue(s,items[1]) : 0;
       let v2 = n > 2 ? lineValue(s,items[2]) : 0;
       let v3 = n > 3 ? lineValue(s,items[3]) : 0;
-      let ids = [items[0].id, items[n > 1 ? 1 : 0].id, items[n > 2 ? 2 : 0].id, items[n > 3 ? 3 : 0].id];
+      let ids = [items[0].id, n > 1 ? items[1].id : '', n > 2 ? items[2].id : '', n > 3 ? items[3].id : ''];
       return v0 > 0 && v1 >= 0 && v2 >= 0 && v3 >= 0
-        && total == v0 + v1 + v2 + v3 && ids.toSet().size() == n;
+        && total == v0 + v1 + v2 + v3 && ids.toSet().difference([''].toSet()).size() == n;
     }
     function ownId(id) { return signed() && request.auth.uid.matches('[A-Za-z0-9_-]{1,128}') && id.matches(request.auth.uid + '_[0-9a-fA-F-]{36}'); }
+    // V8: configurações públicas da loja; endereço do cliente fica somente no pedido.
+    function validDeliveryConfig(d) {
+      return exact(d,['enabled','minimumCents','etaMinutes']) && d.enabled is bool
+        && d.minimumCents is int && d.minimumCents >= 0 && d.minimumCents <= 10000000
+        && d.etaMinutes is int && d.etaMinutes >= 5 && d.etaMinutes <= 180;
+    }
+    function validZone(d) {
+      return exact(d,['name','feeCents','active']) && required(d.name,100)
+        && d.feeCents is int && d.feeCents >= 0 && d.feeCents <= 100000 && d.active is bool;
+    }
+    function deliveryRate(s,v,subtotal) {
+      let cfg = get(/databases/$(database)/documents/stores/$(s)/preferences/delivery).data;
+      let z = get(/databases/$(database)/documents/stores/$(s)/deliveryZones/$(v.zoneId)).data;
+      return cfg.enabled == true && subtotal >= cfg.minimumCents && v.etaMinutes == cfg.etaMinutes
+        && z.active == true && v.zoneName == z.name && v.feeCents == z.feeCents;
+    }
+    function validDelivery(s,v,subtotal) {
+      // Todos os oito campos são lidos abaixo ou em deliveryRate.
+      // hasOnly rejeita campos extras; campos ausentes provocam negação.
+      return v is map && v.keys().hasOnly(['zoneId','zoneName','feeCents','etaMinutes','street','number','complement','phone'])
+        && productId(v.zoneId) && v.feeCents is int && v.feeCents >= 0 && v.feeCents <= 100000
+        && v.etaMinutes is int && required(v.zoneName,100)
+        && required(v.street,160) && required(v.number,30) && txt(v.complement,120)
+        && v.phone is string && v.phone.matches('[0-9]{10,15}')
+        && deliveryRate(s,v,subtotal);
+    }
     function validOrder(s,id,d) {
       let st = shop(s);
-      return ownId(id) && exact(d,['items','totalCents','userId','customerName','note','payment','pixKey','paymentStatus','status','fulfillment','createdAt'])
+      let items = d.items;
+      let mode = d.fulfillment;
+      let subtotal = d.totalCents - (mode == 'entrega' ? d.delivery.feeCents : 0);
+      return request.auth.uid.matches('[A-Za-z0-9_-]{1,128}') && id.matches(request.auth.uid + '_[0-9a-fA-F-]{36}')
+        && d.keys().hasOnly(['items','totalCents','userId','customerName','note','payment','pixKey','paymentStatus','status','fulfillment','createdAt','delivery'])
         && d.userId == request.auth.uid && required(d.customerName,100) && txt(d.note,300)
-        && d.status == 'aguardando' && d.paymentStatus == 'pendente' && d.fulfillment == 'retirada' && d.createdAt == request.time
+        && d.status == 'aguardando' && d.paymentStatus == 'pendente' && d.createdAt == request.time
         && st.active == true && st.acceptingOrders == true && d.payment in ['pix','dinheiro','cartao'] && d.payment in st.payments
         && d.pixKey == (d.payment == 'pix' ? st.pixKey : '')
-        && d.items is list && d.items.size() >= 1 && d.items.size() <= 4 && d.totalCents is int && d.totalCents > 0
-        && validTotal(s,d.items,d.totalCents);
+        && items is list && items.size() >= 1 && items.size() <= 4 && d.totalCents is int && subtotal > 0
+        && ((mode == 'retirada' && !('delivery' in d)) || (mode == 'entrega' && validDelivery(s,d.delivery,subtotal)))
+        && validTotal(s,items,subtotal);
     }
     function orderUpdate(old,n) {
       let changed = n.diff(old).affectedKeys();
@@ -92,6 +142,19 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/storeOwners/$(s)).data.uid is string;
       allow update: if (superAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active']) && request.resource.data.active is bool)
         || (owner(s) && resource.data.active == true && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','description','logoUrl','bannerUrl','color','whatsapp','address','hours','acceptingOrders','payments','pixKey']) && validStore(request.resource.data));
+      match /preferences/appearance {
+        allow get: if active(s);
+        allow create,update: if active(s) && owner(s) && validAppearance(request.resource.data);
+      }
+      match /preferences/delivery {
+        allow get: if active(s);
+        allow create,update: if active(s) && owner(s) && validDeliveryConfig(request.resource.data);
+      }
+      match /deliveryZones/{id} {
+        allow get,list: if (active(s) && resource.data.active == true) || (active(s) && owner(s));
+        allow create,update: if active(s) && owner(s) && productId(id) && validZone(request.resource.data);
+        allow delete: if active(s) && owner(s);
+      }
       match /products/{id} {
         allow get,list: if (active(s) && resource.data.active == true) || (active(s) && owner(s));
         allow create,update: if active(s) && owner(s) && productId(id) && validProduct(request.resource.data);

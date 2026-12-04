@@ -1,6 +1,8 @@
 import { collection, doc, runTransaction, serverTimestamp, updateDoc, addDoc, deleteDoc } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import { MAX_LINES, validSlug, validId, validPayment, calculate, nextStatus, imageValue } from './domain.mjs';
+import { deliverySnapshot } from './delivery.mjs';
+import { validOffer } from './offers.mjs';
 const store=s=>doc(db,'stores',s), owner=s=>doc(db,'storeOwners',s);
 const uid=()=>{if(!auth.currentUser)throw Error('Entre com Google.');return auth.currentUser.uid;};
 const text=(v,max,required=false)=>{if(typeof v!=='string'||v.length>max||(required&&!v.trim()))throw Error('Preencha os campos corretamente.');return v.trim();};
@@ -31,6 +33,7 @@ export async function call(action,d){
  case 'saveProduct': {
    const p={name:text(d.name,120,true),description:text(d.description,500),category:text(d.category,80,true),imageUrl:image(d.imageUrl),priceCents:d.priceCents,active:d.active};
    if(!Number.isInteger(p.priceCents)||p.priceCents<1||p.priceCents>10000000)throw Error('Preço inválido.');
+   if(d.offer!==undefined){if(!validOffer(d.offer,p.priceCents))throw Error('Configuração comercial inválida.');p.offer=d.offer;}
    if(d.id){if(!validId(d.id))throw Error('Produto inválido.');await updateDoc(prod(s,d.id),p);return {id:d.id};}
    const r=await addDoc(collection(db,'stores',s,'products'),p);return {id:r.id};
  }
@@ -44,10 +47,19 @@ export async function call(action,d){
      if(!shop?.active||!shop.acceptingOrders||!shop.payments.includes(d.payment))throw Error('Loja fechada ou pagamento indisponível.');
      const snaps=await Promise.all(d.items.map(i=>tx.get(prod(s,i.id))));
      const result=calculate(d.items,new Map(snaps.filter(p=>p.exists()).map(p=>[p.id,p.data()])));
-     if(result.totalCents!==d.expectedTotalCents)throw Error('O preço mudou. Revise o carrinho.');
+     const fulfillment=d.fulfillment??'retirada';
+     if(!['retirada','entrega'].includes(fulfillment))throw Error('Forma de recebimento inválida.');
+     let delivery;
+     if(fulfillment==='entrega'){
+       if(!validId(d.zoneId))throw Error('Selecione um bairro válido.');
+       const [cfg,z]=await Promise.all([tx.get(doc(db,'stores',s,'preferences','delivery')),tx.get(doc(db,'stores',s,'deliveryZones',d.zoneId))]);
+       delivery=deliverySnapshot({config:cfg.data(),zone:z.exists()?{...z.data(),id:z.id}:null,subtotalCents:result.totalCents,address:d.address});
+     }
+     const totalCents=result.totalCents+(delivery?.feeCents??0);
+     if(totalCents!==d.expectedTotalCents)throw Error('O preço ou a taxa de entrega mudou. Revise o carrinho.');
      const pixKey=d.payment==='pix'?shop.pixKey:'';
-     tx.set(r,{...result,userId:user,customerName,note,payment:d.payment,pixKey,paymentStatus:'pendente',status:'aguardando',fulfillment:'retirada',createdAt:serverTimestamp()});
-     return {id:r.id,totalCents:result.totalCents,pixKey};
+     tx.set(r,{...result,totalCents,userId:user,customerName,note,payment:d.payment,pixKey,paymentStatus:'pendente',status:'aguardando',fulfillment,...(delivery?{delivery}:{}),createdAt:serverTimestamp()});
+     return {id:r.id,totalCents,pixKey};
    });
  }
  case 'updateOrder': {
